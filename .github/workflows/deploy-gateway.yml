@@ -1,0 +1,128 @@
+name: Deploy Gateway
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "applications/gateway/**"
+      - "infrastructure/kubernetes/gateway/**"
+      - "infrastructure/kubernetes/vllm/**"
+      - "infrastructure/kubernetes/storage/**"
+  workflow_dispatch: {}
+
+permissions:
+  id-token: write   # required for AWS OIDC
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  CLUSTER_NAME: llm-platform-eks
+  ECR_REPO_NAME: llm-gateway
+
+jobs:
+  # ---------------------------------------------------------------------
+  # Gate 1: infra must already exist and be healthy (it's created manually,
+  # not by this pipeline). If this fails, the job fails immediately and
+  # neither build-and-push nor deploy run at all.
+  # ---------------------------------------------------------------------
+  verify-infra:
+    name: Verify infra is set up correctly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Run strict infra check
+        env:
+          AWS_REGION: ${{ env.AWS_REGION }}
+          CLUSTER_NAME: ${{ env.CLUSTER_NAME }}
+          ECR_REPO_NAME: ${{ env.ECR_REPO_NAME }}
+        run: ./scripts/ci-check-infra.sh
+
+  # ---------------------------------------------------------------------
+  # Gate 2: only runs if verify-infra passed. Builds and pushes the image.
+  # ---------------------------------------------------------------------
+  build-and-push:
+    name: Build and push gateway image
+    needs: verify-infra
+    runs-on: ubuntu-latest
+    outputs:
+      image_uri: ${{ steps.image.outputs.uri }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push
+        id: image
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE_TAG="${GITHUB_SHA::12}"
+          IMAGE_URI="${REGISTRY}/${ECR_REPO_NAME}:${IMAGE_TAG}"
+          docker build -t "${IMAGE_URI}" applications/gateway
+          docker push "${IMAGE_URI}"
+          echo "uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------
+  # Gate 3: manual approval via the "production" GitHub Environment
+  # (configure a required reviewer under Settings > Environments). Only
+  # runs if build-and-push succeeded.
+  # ---------------------------------------------------------------------
+  deploy:
+    name: Deploy to EKS
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Connect to EKS
+        run: aws eks update-kubeconfig --region "${AWS_REGION}" --name "${CLUSTER_NAME}"
+
+      - name: Apply storage manifests
+        run: kubectl apply -f infrastructure/kubernetes/storage/
+
+      - name: Apply vLLM manifests
+        run: kubectl apply -f infrastructure/kubernetes/vllm/
+
+      - name: Render and apply gateway manifests
+        env:
+          GATEWAY_IMAGE: ${{ needs.build-and-push.outputs.image_uri }}
+        run: |
+          kubectl apply -f infrastructure/kubernetes/gateway/configmap.yaml
+          envsubst < infrastructure/kubernetes/gateway/deployment.yaml | kubectl apply -f -
+          kubectl apply -f infrastructure/kubernetes/gateway/service.yaml
+
+      - name: Wait for gateway rollout
+        run: kubectl rollout status deployment/llm-gateway --timeout=180s
+
+      - name: Show gateway Load Balancer
+        run: |
+          kubectl get service llm-gateway-service \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || true

@@ -1,0 +1,75 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-gateway
+  namespace: default
+  labels:
+    app: llm-gateway
+
+spec:
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app: llm-gateway
+
+  template:
+    metadata:
+      labels:
+        app: llm-gateway
+
+    spec:
+      containers:
+        - name: gateway
+          image: ${GATEWAY_IMAGE}
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+
+          env:
+            - name: VLLM_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: gateway-config
+                  key: VLLM_URL
+
+            - name: GATEWAY_API_KEY
+              value: "dev-key"
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+
+      restartPolicy: Always
